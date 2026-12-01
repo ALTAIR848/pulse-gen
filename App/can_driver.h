@@ -1,0 +1,39 @@
+/**
+ * @file    can_driver.h
+ * @brief   CAN驱动封装层(仿jxps-deep-osc的can_driver分层, bxCAN实现)
+ *          驱动层不认识应用层: 接收经弱函数can_receive_process分发给应用层重定义
+ */
+#ifndef __CAN_DRIVER_H
+#define __CAN_DRIVER_H
+
+#include "stm32f1xx_hal.h"
+
+/**
+ * @brief 配置过滤器并启动CAN(过滤参数为29位逻辑ID值, 内部换算寄存器布局)
+ * @param hcan      句柄
+ * @param filter    逻辑过滤ID(如 目标地址<<8)
+ * @param mask      逻辑过滤掩码(如 0xFF<<8)
+ * @param it_enable 1=使能FIFO0接收中断
+ */
+void can_init(CAN_HandleTypeDef* hcan, uint32_t filter, uint32_t mask, uint8_t it_enable);
+
+/**
+ * @brief 扩展帧发送(邮箱满时直接返回失败, 不阻塞)
+ * @param header 29位扩展ID
+ * @param data   数据(最多8字节)
+ * @param length 数据长度
+ * @return HAL_OK=成功
+ */
+HAL_StatusTypeDef can_send_to_fifo(CAN_HandleTypeDef* hcan, uint32_t header, uint8_t* data, uint32_t length);
+
+/**
+ * @brief 取走FIFO0中全部报文并逐帧分发(接收中断/轮询共用)
+ */
+void can_handle_rx_frame(CAN_HandleTypeDef* hcan);
+
+/**
+ * @brief 接收分发(弱函数): 应用层重定义, 参数与osc一致
+ */
+__weak void can_receive_process(CAN_HandleTypeDef* hcan, uint32_t header, uint8_t* data, uint16_t length);
+
+#endif /* __CAN_DRIVER_H */

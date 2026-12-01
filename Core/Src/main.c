@@ -31,6 +31,7 @@
 #include "key.h"
 #include "display.h"
 #include "pwm.h"
+#include "can_app.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -572,6 +573,9 @@ static void app_1s_task(void)
            p->ch[5].enabled, p->ch[5].duty_bp / 100u, p->ch[5].duty_bp % 100u, p->ch[5].phase_pct);
   printf("%s", g_line);
 
+  /* ACDC心跳: 1Hz(gw协议心跳帧, 开机时另下发过一次关机帧) */
+  can_app_1s_task();
+
   /* 模式行秒数更新, 走整页刷新 */
   g_display_dirty = 1;
 }
@@ -616,6 +620,7 @@ int main(void)
   LED1_OFF();
   pulse_param_init();
   printf("param load %s\r\n", pulse_param_load() ? "OK(flash)" : "DEFAULT");
+  can_app_init();               /* CAN启动+过滤, 初始化gw电源0x80 */
   key_init();
   display_init();
   main_rebuild_page();
