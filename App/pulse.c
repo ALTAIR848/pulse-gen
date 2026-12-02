@@ -25,10 +25,17 @@ static uint8_t s_edit_row_kind = 0;     /* pulse_row_type_t, 区分±1线性参�
 static uint8_t s_edit_idx = 0;          /* 占空比/相位用通道索引 */
 static uint32_t *s_edit_ptr = 0;        /* 直接指向被编辑的参数(通用方案) */
 static uint32_t s_edit_backup = 0;
+static uint32_t s_edit_min = 1u;        /* 通用编辑下限(支持0) */
+static uint32_t s_edit_max = 65535u;
 static char s_edit_name[16];
 
 /* ---- 触发计数 ---- */
 static uint32_t s_trig_count = 0;
+
+/* ---- ACDC双倒计时 + 待执行动作(运行态) ---- */
+static uint16_t s_start_timer_left = 0u;   /* 启动倒计时剩余秒 */
+static uint16_t s_stop_timer_left = 0u;    /* 关闭倒计时剩余秒 */
+static pulse_pending_t s_pending = PULSE_PEND_NONE;  /* 启动倒计时归零后要执行的动作 */
 
 void pulse_param_init(void)
 {
@@ -60,6 +67,15 @@ void pulse_param_init(void)
     g_pulse.cs_clrw_us = 10u;
     g_pulse.cs_clri_us = 10u;
     g_pulse.cs_pulse_us = 10u;
+
+    /* ACDC默认值: 200.0V / 5.00A / 1.00KW, 倒计时不启动, 默认不勾选不开机 */
+    g_pulse.acdc_en = 0u;
+    g_pulse.acdc_on = 0u;
+    g_pulse.acdc_vol_x10 = 2000u;
+    g_pulse.acdc_cur_x100 = 500u;
+    g_pulse.acdc_pwr_x100 = 100u;
+    g_pulse.acdc_start_timer_s = 0u;   /* 默认不使能: 立即输出 */
+    g_pulse.acdc_stop_timer_s = 0u;    /* 默认不使能: 无动作 */
 }
 
 const pulse_param_t *pulse_param_get(void)
@@ -108,6 +124,48 @@ void pulse_cs_disable(void)
     g_pulse.cs_enabled = 0u;
 }
 
+void pulse_acdc_toggle(void)
+{
+    g_pulse.acdc_en = !g_pulse.acdc_en;
+
+    if (!g_pulse.acdc_en)
+    {
+        /* 取消勾选: 视同关闭(标志清掉, 真正的关机帧由main层发) */
+        g_pulse.acdc_on = 0u;
+        pulse_timers_clear();
+    }
+
+    pulse_param_save();   /* acdc_en勾选态持久化 */
+}
+
+void pulse_acdc_disable(void)
+{
+    g_pulse.acdc_en = 0u;
+    g_pulse.acdc_on = 0u;
+    pulse_timers_clear();
+}
+
+void pulse_acdc_sw_toggle(void)
+{
+    if (g_pulse.acdc_en)
+    {
+        g_pulse.acdc_on = !g_pulse.acdc_on;
+        pulse_param_save();   /* 开关态不持久化(save内清0), 仅触发一次保存 */
+    }
+}
+
+uint8_t pulse_acdc_sw_get(void)
+{
+    return g_pulse.acdc_on;
+}
+
+void pulse_acdc_power_off(void)
+{
+    /* 只关机: 保留acdc_en勾选, 清开机态+两个倒计时+pending */
+    g_pulse.acdc_on = 0u;
+    pulse_timers_clear();
+}
+
 const char *pulse_mode_name(pulse_mode_t m)
 {
     return (m < PULSE_MODE_COUNT) ? s_mode_name[m] : "?";
@@ -124,7 +182,13 @@ const char *pulse_ch_name_full(uint8_t ch_idx)
 }
 
 /**
- * @brief  按当前模式生成主页行列表(第一行固定为模式行)
+ * @brief  按当前模式生成主页行列表
+ * @note   排版(自上而下):
+ *         1) Mode 固定首行
+ *         2) 动作行按模式置顶(PWM=PWMEn / Dual=Trig / CS=ClrEn+Trig)
+ *         3) Tup/Tdn 双倒计时(全局常驻, 不依赖ACDC勾选)
+ *         4) 各模式参数区(动作行已置顶, 此处不再重复)
+ *         5) ACDC勾选项 + 勾选后展开 V/A/KW/SW (置末行)
  */
 void pulse_build_main_page(pulse_page_t *page)
 {
@@ -133,13 +197,42 @@ void pulse_build_main_page(pulse_page_t *page)
     page->row[page->count].idx = 0u;
     page->count++;
 
+    /* ---- 2) 动作行按模式置顶 ---- */
     if (g_pulse.mode == PULSE_MODE_PWM)
     {
-        /* PWM总使能(布尔) */
         page->row[page->count].type = (uint8_t)PULSE_ROW_PWM_EN;
         page->row[page->count].idx = 0u;
         page->count++;
+    }
+    else if (g_pulse.mode == PULSE_MODE_DUAL)
+    {
+        page->row[page->count].type = (uint8_t)PULSE_ROW_TRIGGER;
+        page->row[page->count].idx = 0u;
+        page->count++;
+    }
+    else    /* 清零+单脉冲: ClrEn 与 Trig 均置顶 */
+    {
+        page->row[page->count].type = (uint8_t)PULSE_ROW_CS_EN;
+        page->row[page->count].idx = 0u;
+        page->count++;
 
+        page->row[page->count].type = (uint8_t)PULSE_ROW_TRIGGER;
+        page->row[page->count].idx = 0u;
+        page->count++;
+    }
+
+    /* ---- 3) 双倒计时: 全局常驻, 不受ACDC勾选影响 ---- */
+    page->row[page->count].type = (uint8_t)PULSE_ROW_ACDC_TIMER_START;
+    page->row[page->count].idx = 0u;
+    page->count++;
+
+    page->row[page->count].type = (uint8_t)PULSE_ROW_ACDC_TIMER_STOP;
+    page->row[page->count].idx = 0u;
+    page->count++;
+
+    /* ---- 4) 各模式参数区(动作行已置顶, 此处仅参数) ---- */
+    if (g_pulse.mode == PULSE_MODE_PWM)
+    {
         /* 通道选择入口 */
         page->row[page->count].type = (uint8_t)PULSE_ROW_CHSEL;
         page->row[page->count].idx = 0u;
@@ -207,11 +300,25 @@ void pulse_build_main_page(pulse_page_t *page)
             }
         }
     }
-    else if (g_pulse.mode == PULSE_MODE_DUAL)   /* 双脉冲 */
+    else if (g_pulse.mode == PULSE_MODE_DUAL)   /* 双脉冲: Trig已置顶 */
+    {
+        static const uint8_t rows[3] = {
+            (uint8_t)PULSE_ROW_DUAL_P1, (uint8_t)PULSE_ROW_DUAL_GAP,
+            (uint8_t)PULSE_ROW_DUAL_P2
+        };
+
+        for (uint32_t i = 0u; i < 3u; i++)
+        {
+            page->row[page->count].type = rows[i];
+            page->row[page->count].idx = 0u;
+            page->count++;
+        }
+    }
+    else    /* 清零+单脉冲: ClrEn/Trig已置顶, 此处仅参数 */
     {
         static const uint8_t rows[4] = {
-            (uint8_t)PULSE_ROW_DUAL_P1, (uint8_t)PULSE_ROW_DUAL_GAP,
-            (uint8_t)PULSE_ROW_DUAL_P2, (uint8_t)PULSE_ROW_TRIGGER
+            (uint8_t)PULSE_ROW_CS_FREQ, (uint8_t)PULSE_ROW_CS_CLRW,
+            (uint8_t)PULSE_ROW_CS_CLRI, (uint8_t)PULSE_ROW_CS_PULSE
         };
 
         for (uint32_t i = 0u; i < 4u; i++)
@@ -221,17 +328,22 @@ void pulse_build_main_page(pulse_page_t *page)
             page->count++;
         }
     }
-    else    /* 清零+单脉冲 */
+
+    /* ---- 5) ACDC勾选项 + 展开(V/A/KW/SW, 置末行) ---- */
+    page->row[page->count].type = (uint8_t)PULSE_ROW_ACDC_EN;
+    page->row[page->count].idx = 0u;
+    page->count++;
+
+    if (g_pulse.acdc_en)
     {
-        static const uint8_t rows[6] = {
-            (uint8_t)PULSE_ROW_CS_EN, (uint8_t)PULSE_ROW_TRIGGER,
-            (uint8_t)PULSE_ROW_CS_FREQ, (uint8_t)PULSE_ROW_CS_CLRW,
-            (uint8_t)PULSE_ROW_CS_CLRI, (uint8_t)PULSE_ROW_CS_PULSE
+        static const uint8_t acdc_rows[4] = {
+            (uint8_t)PULSE_ROW_ACDC_VOL, (uint8_t)PULSE_ROW_ACDC_CUR,
+            (uint8_t)PULSE_ROW_ACDC_PWR, (uint8_t)PULSE_ROW_ACDC_SW
         };
 
-        for (uint32_t i = 0u; i < 6u; i++)
+        for (uint32_t i = 0u; i < 4u; i++)
         {
-            page->row[page->count].type = rows[i];
+            page->row[page->count].type = acdc_rows[i];
             page->row[page->count].idx = 0u;
             page->count++;
         }
@@ -252,6 +364,7 @@ uint8_t pulse_begin_edit(uint8_t row_type, uint8_t idx, pulse_edit_info_t *info)
     uint32_t max = 65535u;
 
     info->bp = 0u;      /* 默认整数显示, 占空比分支单独置1(万分比) */
+    info->dec = 0u;     /* 默认整数, ACDC定点数分支单独置1/2 */
 
     switch ((pulse_row_type_t)row_type)
     {
@@ -355,6 +468,77 @@ uint8_t pulse_begin_edit(uint8_t row_type, uint8_t idx, pulse_edit_info_t *info)
             ptr = &g_pulse.cs_pulse_us;
             break;
 
+        /* ACDC定点数: 用row_kind分派(字段为uint16, 不能直接挂uint32指针) */
+        case PULSE_ROW_ACDC_VOL:
+            snprintf(s_edit_name, sizeof(s_edit_name), "Volt");
+            info->name = s_edit_name;
+            info->unit = "V";
+            info->value = g_pulse.acdc_vol_x10;
+            info->min = 0u;
+            info->max = 10000u;         /* 1000.0V */
+            info->dec = 1u;             /* x10 -> 0.1V */
+            s_edit_ptr = 0;
+            s_edit_backup = g_pulse.acdc_vol_x10;
+            s_edit_row_kind = (uint8_t)PULSE_ROW_ACDC_VOL;
+            s_edit_active = 1u;
+            return 1u;
+
+        case PULSE_ROW_ACDC_CUR:
+            snprintf(s_edit_name, sizeof(s_edit_name), "Curr");
+            info->name = s_edit_name;
+            info->unit = "A";
+            info->value = g_pulse.acdc_cur_x100;
+            info->min = 0u;
+            info->max = 5000u;          /* 50.00A */
+            info->dec = 2u;             /* x100 -> 0.01A */
+            s_edit_ptr = 0;
+            s_edit_backup = g_pulse.acdc_cur_x100;
+            s_edit_row_kind = (uint8_t)PULSE_ROW_ACDC_CUR;
+            s_edit_active = 1u;
+            return 1u;
+
+        case PULSE_ROW_ACDC_PWR:
+            snprintf(s_edit_name, sizeof(s_edit_name), "Power");
+            info->name = s_edit_name;
+            info->unit = "KW";
+            info->value = g_pulse.acdc_pwr_x100;
+            info->min = 0u;
+            info->max = 2000u;          /* 20.00KW (满量程) */
+            info->dec = 2u;             /* x100 -> 0.01KW */
+            s_edit_ptr = 0;
+            s_edit_backup = g_pulse.acdc_pwr_x100;
+            s_edit_row_kind = (uint8_t)PULSE_ROW_ACDC_PWR;
+            s_edit_active = 1u;
+            return 1u;
+
+        case PULSE_ROW_ACDC_TIMER_START:
+            snprintf(s_edit_name, sizeof(s_edit_name), "Tup");
+            info->name = s_edit_name;
+            info->unit = "s";
+            info->value = g_pulse.acdc_start_timer_s;
+            info->min = 0u;
+            info->max = 3600u;
+            info->dec = 0u;
+            s_edit_ptr = 0;
+            s_edit_backup = g_pulse.acdc_start_timer_s;
+            s_edit_row_kind = (uint8_t)PULSE_ROW_ACDC_TIMER_START;
+            s_edit_active = 1u;
+            return 1u;
+
+        case PULSE_ROW_ACDC_TIMER_STOP:
+            snprintf(s_edit_name, sizeof(s_edit_name), "Tdn");
+            info->name = s_edit_name;
+            info->unit = "s";
+            info->value = g_pulse.acdc_stop_timer_s;
+            info->min = 0u;
+            info->max = 3600u;
+            info->dec = 0u;
+            s_edit_ptr = 0;
+            s_edit_backup = g_pulse.acdc_stop_timer_s;
+            s_edit_row_kind = (uint8_t)PULSE_ROW_ACDC_TIMER_STOP;
+            s_edit_active = 1u;
+            return 1u;
+
         default:
             return 0u;
     }
@@ -366,6 +550,8 @@ uint8_t pulse_begin_edit(uint8_t row_type, uint8_t idx, pulse_edit_info_t *info)
     info->max = max;
     s_edit_ptr = ptr;
     s_edit_backup = *ptr;
+    s_edit_min = min;
+    s_edit_max = max;
     s_edit_row_kind = row_type;
     s_edit_active = 1u;
     return 1u;
@@ -430,12 +616,76 @@ void pulse_edit_step(int8_t dir, uint32_t mult)
         return;
     }
 
+    /* ACDC定点数: uint16字段, ±(1*mult)线性步进, 钳制到各自范围 */
+    if (s_edit_row_kind == (uint8_t)PULSE_ROW_ACDC_VOL ||
+        s_edit_row_kind == (uint8_t)PULSE_ROW_ACDC_CUR ||
+        s_edit_row_kind == (uint8_t)PULSE_ROW_ACDC_PWR ||
+        s_edit_row_kind == (uint8_t)PULSE_ROW_ACDC_TIMER_START ||
+        s_edit_row_kind == (uint8_t)PULSE_ROW_ACDC_TIMER_STOP)
+    {
+        uint16_t *pv = 0;
+        uint32_t max = 0u;
+        int32_t cap = 100;
+
+        switch ((pulse_row_type_t)s_edit_row_kind)
+        {
+            case PULSE_ROW_ACDC_VOL:
+                pv = &g_pulse.acdc_vol_x10;
+                max = 10000u;
+                break;
+
+            case PULSE_ROW_ACDC_CUR:
+                pv = &g_pulse.acdc_cur_x100;
+                max = 5000u;
+                break;
+
+            case PULSE_ROW_ACDC_PWR:
+                pv = &g_pulse.acdc_pwr_x100;
+                max = 2000u;
+                break;
+
+            case PULSE_ROW_ACDC_TIMER_START:
+                pv = &g_pulse.acdc_start_timer_s;
+                max = 3600u;
+                cap = 1000;
+                break;
+
+            default:    /* TIMER_STOP */
+                pv = &g_pulse.acdc_stop_timer_s;
+                max = 3600u;
+                cap = 1000;
+                break;
+        }
+
+        {
+            int32_t m = (mult > (uint32_t)cap) ? cap : (int32_t)mult;
+            int32_t v = (int32_t)*pv + (int32_t)dir * m;
+
+            if (v < 0)
+            {
+                v = 0;
+            }
+
+            if (v > (int32_t)max)
+            {
+                v = (int32_t)max;
+            }
+
+            *pv = (uint16_t)v;
+        }
+        return;
+    }
+
     if (s_edit_ptr != 0)
     {
-        uint32_t max = (s_edit_ptr == &g_pulse.freq_hz[0] || s_edit_ptr == &g_pulse.freq_hz[1] ||
-                        s_edit_ptr == &g_pulse.cs_freq_hz)
-                       ? PULSE_FREQ_MAX : 65535u;
-        uint32_t step = (mult > max) ? max : mult;
+        uint32_t max = s_edit_max;
+        uint32_t min = s_edit_min;
+        uint32_t step = (mult > (max - min)) ? (max - min) : mult;
+
+        if (step == 0u)
+        {
+            step = 1u;
+        }
 
         if (dir > 0)
         {
@@ -445,7 +695,9 @@ void pulse_edit_step(int8_t dir, uint32_t mult)
         }
         else
         {
-            *s_edit_ptr = (*s_edit_ptr > step) ? (*s_edit_ptr - step) : 1u;
+            uint32_t v = *s_edit_ptr;
+
+            *s_edit_ptr = (v > (min + step)) ? (v - step) : min;
         }
     }
 }
@@ -463,6 +715,27 @@ uint32_t pulse_edit_value(void)
         return (s_edit_row_kind == (uint8_t)PULSE_ROW_CH_DUTY)
                ? (uint32_t)g_pulse.ch[s_edit_idx].duty_bp
                : (uint32_t)g_pulse.ch[s_edit_idx].phase_pct;
+    }
+
+    switch ((pulse_row_type_t)s_edit_row_kind)
+    {
+        case PULSE_ROW_ACDC_VOL:
+            return g_pulse.acdc_vol_x10;
+
+        case PULSE_ROW_ACDC_CUR:
+            return g_pulse.acdc_cur_x100;
+
+        case PULSE_ROW_ACDC_PWR:
+            return g_pulse.acdc_pwr_x100;
+
+        case PULSE_ROW_ACDC_TIMER_START:
+            return g_pulse.acdc_start_timer_s;
+
+        case PULSE_ROW_ACDC_TIMER_STOP:
+            return g_pulse.acdc_stop_timer_s;
+
+        default:
+            break;
     }
 
     return (s_edit_ptr != 0) ? *s_edit_ptr : 0u;
@@ -487,6 +760,34 @@ void pulse_edit_cancel(void)
     {
         g_pulse.ch[s_edit_idx].phase_pct = (uint8_t)s_edit_backup;
     }
+    else
+    {
+        switch ((pulse_row_type_t)s_edit_row_kind)
+        {
+            case PULSE_ROW_ACDC_VOL:
+                g_pulse.acdc_vol_x10 = (uint16_t)s_edit_backup;
+                break;
+
+            case PULSE_ROW_ACDC_CUR:
+                g_pulse.acdc_cur_x100 = (uint16_t)s_edit_backup;
+                break;
+
+            case PULSE_ROW_ACDC_PWR:
+                g_pulse.acdc_pwr_x100 = (uint16_t)s_edit_backup;
+                break;
+
+            case PULSE_ROW_ACDC_TIMER_START:
+                g_pulse.acdc_start_timer_s = (uint16_t)s_edit_backup;
+                break;
+
+            case PULSE_ROW_ACDC_TIMER_STOP:
+                g_pulse.acdc_stop_timer_s = (uint16_t)s_edit_backup;
+                break;
+
+            default:
+                break;
+        }
+    }
 
     s_edit_active = 0u;
 }
@@ -507,6 +808,88 @@ void pulse_trigger_fire(void)
 uint32_t pulse_trigger_count(void)
 {
     return s_trig_count;
+}
+
+/* ---- ACDC双倒计时 + 待执行动作 ----
+ * 启动倒计时: "触发脉冲/使能PWM"事件到达时若>0, 装填pending动作并延迟到归零后执行;
+ *             若acdc_en勾选, 事件发生时立即开机(由main层发开机帧)。
+ * 关闭倒计时: 事件到达时若>0, 归零后由main层关PWM+ACDC。
+ * 两者互不依赖acdc_en: 未勾选时启动倒计时仍延迟输出, 只是不附带开机动作。
+ */
+void pulse_start_timer_begin(void)
+{
+    s_start_timer_left = g_pulse.acdc_start_timer_s;
+}
+
+uint8_t pulse_start_timer_tick(void)
+{
+    if (s_start_timer_left == 0u)
+    {
+        return 0u;
+    }
+
+    s_start_timer_left--;
+
+    return (s_start_timer_left == 0u) ? 1u : 0u;
+}
+
+uint16_t pulse_start_timer_left(void)
+{
+    return s_start_timer_left;
+}
+
+uint8_t pulse_start_timer_running(void)
+{
+    return (s_start_timer_left > 0u) ? 1u : 0u;
+}
+
+void pulse_stop_timer_begin(void)
+{
+    s_stop_timer_left = g_pulse.acdc_stop_timer_s;
+}
+
+uint8_t pulse_stop_timer_tick(void)
+{
+    if (s_stop_timer_left == 0u)
+    {
+        return 0u;
+    }
+
+    s_stop_timer_left--;
+
+    return (s_stop_timer_left == 0u) ? 1u : 0u;
+}
+
+uint16_t pulse_stop_timer_left(void)
+{
+    return s_stop_timer_left;
+}
+
+uint8_t pulse_stop_timer_running(void)
+{
+    return (s_stop_timer_left > 0u) ? 1u : 0u;
+}
+
+void pulse_timers_clear(void)
+{
+    s_start_timer_left = 0u;
+    s_stop_timer_left = 0u;
+    s_pending = PULSE_PEND_NONE;
+}
+
+void pulse_pending_set(pulse_pending_t act)
+{
+    s_pending = act;
+}
+
+pulse_pending_t pulse_pending_get(void)
+{
+    return s_pending;
+}
+
+void pulse_pending_clear(void)
+{
+    s_pending = PULSE_PEND_NONE;
 }
 
 /* ---- 参数掉电保存(FLASH最后一页, 移植自例程19) ----
@@ -532,6 +915,8 @@ void pulse_param_save(void)
 
     snap.pwm_enabled = 0u;      /* 使能态不持久化 */
     snap.cs_enabled = 0u;
+    /* acdc_en勾选态持久化(上电展开设置行); acdc_on开机态不持久化(上电默认关机) */
+    snap.acdc_on = 0u;
 
     /* 结构体字节流 -> 小端半字(奇数字节补0) */
     for (i = 0u; i < n; i++)
@@ -596,6 +981,8 @@ uint8_t pulse_param_load(void)
 
     tmp.pwm_enabled = 0u;       /* 使能态不持久化: 上电不自动开输出 */
     tmp.cs_enabled = 0u;
+    tmp.acdc_on = 0u;           /* 开机态不持久化: 上电默认关机(acdc_en勾选态保留) */
     g_pulse = tmp;
+    pulse_timers_clear();
     return 1u;
 }

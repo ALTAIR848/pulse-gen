@@ -329,6 +329,13 @@ uint8_t pwm_validate(const pwm_req_t *req)
     return 1u;
 }
 
+/* ---- 清零+单脉冲 运行状态(定义在pwm_stop之前, 供stop/fire/ISR共用) ---- */
+static uint8_t s_cs_armed = 0;      /* 1=T4已武装(等待CC3中断启动) */
+static uint8_t s_cs_clr_on = 0;     /* 1=清零时基T3运行中(进入模式即置1, 与ClrEn输出无关) */
+static uint8_t s_cs_clr_out = 0;    /* 1=CH1清零波形输出中(=ClrEn), 时基运行期间可动态开关 */
+static uint16_t s_cs_w3 = 0u;       /* 清零脉宽T3 tick, 供set_clr_output恢复PWM1用 */
+static volatile uint8_t s_cs_done = 0;  /* ISR置位: 单脉冲完成, 供主循环打印 */
+
 /* ---- 停止 ---- */
 void pwm_stop(void)
 {
@@ -397,6 +404,12 @@ void pwm_stop(void)
     /* 同理清T3 CC3中断(清零+单脉冲武装用), 防止残留到其他模式误触发 */
     __HAL_TIM_DISABLE_IT(&htim3, TIM_DIER_CC3IE);
     TIM3->SR = (uint16_t)~TIM_SR_CC3IF;
+    /* 清CS模式状态: 时基/输出/武装全部复位, 避免ClrEn翻OFF(pwm_stop)后再fire
+     * 仍是armed=1挂住或误判时基运行(旧版s_cs_clr_on残留隐患) */
+    s_cs_clr_on = 0u;
+    s_cs_clr_out = 0u;
+    s_cs_armed = 0u;
+    s_cs_w3 = 0u;
     s_running = 0u;
 }
 
@@ -718,9 +731,7 @@ uint8_t pwm_oneshot_poll(void)
  *   保证一次触发正好一个单脉冲, 且无主循环轮询窗口期的重触发竞态 */
 #define PWM_US_TICK(us, psc)    (((us) * (PWM_TIM_CLOCK_HZ / 1000000u) + (psc) / 2u) / (psc))
 
-static uint8_t s_cs_armed = 0;      /* 1=T4已武装(等待CC3中断启动) */
-static uint8_t s_cs_clr_on = 0;     /* 1=清零信号流运行中 */
-static volatile uint8_t s_cs_done = 0;  /* ISR置位: 单脉冲完成, 供主循环打印 */
+/* CS模式运行状态见文件前部(pwm_stop之前)定义 */
 
 uint8_t pwm_cs_validate(uint32_t freq_hz, uint32_t clrw_us, uint32_t clri_us,
                         uint32_t pulse_us)
@@ -853,12 +864,14 @@ void pwm_cs_apply(uint32_t freq_hz, uint32_t clrw_us, uint32_t clri_us,
     pwm_tim4_init(psc4, arr4, 0u);
     TIM4->CR1 |= TIM_CR1_OPM;
 
-    /* T3 CH1 清零信号: PWM1, 周期起点高电平w3(clrw), 之后低; CC1E沿用stop置位 */
+    /* T3 CH1 清零信号: 底层统一配成PWM1(周期起点高w3), 保存脉宽tick;
+     * 实际是否输出由 pwm_cs_set_clr_output(clr_en) 按ClrEn决定, 运行期可动态切换 */
     oc.OCMode = TIM_OCMODE_PWM1;
     oc.Pulse = (uint16_t)w3;
     oc.OCPolarity = TIM_OCPOLARITY_HIGH;
     oc.OCFastMode = TIM_OCFAST_DISABLE;
     (void)HAL_TIM_OC_ConfigChannel(&htim3, &oc, TIM_CHANNEL_1);
+    s_cs_w3 = (uint16_t)w3;
 
     /* T3 CH3: 仅内部OC3REF(上升沿@ccr3=clrw+clri), 不使能CC3E(引脚不输出).
      * 注: TRGO=OC3REF走T4触发从模式的方案(v3.5.1/3.5.3)实测不可靠 --
@@ -890,22 +903,43 @@ void pwm_cs_apply(uint32_t freq_hz, uint32_t clrw_us, uint32_t clri_us,
     HAL_NVIC_SetPriority(TIM4_IRQn, 1u, 0u);
     HAL_NVIC_EnableIRQ(TIM4_IRQn);
 
-    /* 启动: clr_en=1时T3连续运行产生清零流; T4保持卸装等待fire */
-    s_cs_clr_on = clr_en;
+    /* 时基常驻: 进入CS模式即无条件启动T3(产生CC3触发时基), 与ClrEn无关;
+     * CH1是否输出清零波形由ClrEn经set_clr_output控制; T4保持卸装等待fire */
+    s_cs_clr_on = 1u;
+    pwm_cs_set_clr_output(clr_en);
+    pwm_timer_enable(&htim3);
 
-    if (clr_en != 0u)
+    s_running = 1u;
+}
+
+void pwm_cs_set_clr_output(uint8_t on)
+{
+    TIM_OC_InitTypeDef oc = {0};
+
+    if (s_cs_clr_on == 0u)
     {
-        pwm_timer_enable(&htim3);
+        return;         /* 时基未运行(CH1未配成PWM1), 忽略 */
     }
 
-    s_running = clr_en;
+    /* 运行时动态开关CH1: 不清/停T3, 只重配CH1通道.
+     * ON =PWM1(高电平脉宽s_cs_w3=clrw), 输出清零波形;
+     * OFF=FORCED_INACTIVE(恒低静默), 但CC1E保持使能以确保引脚被驱动到低(F1上CCxE=0会悬空) */
+    oc.OCMode = (on != 0u) ? TIM_OCMODE_PWM1 : TIM_OCMODE_FORCED_INACTIVE;
+    oc.Pulse = (on != 0u) ? s_cs_w3 : 0u;
+    oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+    oc.OCFastMode = TIM_OCFAST_DISABLE;
+    (void)HAL_TIM_OC_ConfigChannel(&htim3, &oc, TIM_CHANNEL_1);
+    TIM_CCxChannelCmd(TIM3, TIM_CHANNEL_1, TIM_CCx_ENABLE);
+    TIM_CHANNEL_STATE_SET(&htim3, TIM_CHANNEL_1, HAL_TIM_CHANNEL_STATE_READY);
+
+    s_cs_clr_out = (on != 0u) ? 1u : 0u;
 }
 
 uint8_t pwm_cs_fire(void)
 {
     if ((s_cs_clr_on == 0u) || (s_cs_armed != 0u))
     {
-        return 0u;      /* 清零流未运行 / 已武装: 丢弃 */
+        return 0u;      /* 时基未运行(未进CS模式) / 已武装: 丢弃; ClrEn=OFF不妨碍触发 */
     }
 
     /* v3.5.2 最终方案: 只武装不启动T4. T3 CC3 比较中断在触发时刻

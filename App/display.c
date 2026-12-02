@@ -5,7 +5,29 @@
  */
 #include "display.h"
 #include "oled.h"
+#include "can_app.h"
 #include <stdio.h>
+
+/**
+ * @brief  定点数转字符串: dec=0整数, 1=x.x, 2=x.xx
+ */
+static void fixed_text(char *buf, uint8_t size, uint32_t value, uint8_t dec)
+{
+    if (dec == 0u)
+    {
+        snprintf(buf, size, "%lu", (unsigned long)value);
+    }
+    else if (dec == 1u)
+    {
+        snprintf(buf, size, "%lu.%lu", (unsigned long)(value / 10u),
+                 (unsigned long)(value % 10u));
+    }
+    else
+    {
+        snprintf(buf, size, "%lu.%02lu", (unsigned long)(value / 100u),
+                 (unsigned long)(value % 100u));
+    }
+}
 
 void display_init(void)
 {
@@ -107,6 +129,75 @@ static uint8_t main_row_text(char *buf, uint8_t size,
         case PULSE_ROW_CS_PULSE:
             return (uint8_t)snprintf(buf, size, "%cPulse:%5lu us", mark,
                                      (unsigned long)p->cs_pulse_us);
+
+        case PULSE_ROW_ACDC_EN:
+            return (uint8_t)snprintf(buf, size, "%cACDC  :%-3s", mark,
+                                     p->acdc_en ? "ON" : "OFF");
+
+        case PULSE_ROW_ACDC_VOL:
+        {
+            uint16_t rb = 0u;
+
+            can_app_acdc_readback(&rb, 0, 0);
+            return (uint8_t)snprintf(buf, size, "%cV :%u.%u>%u.%uV", mark,
+                                     (unsigned)(p->acdc_vol_x10 / 10u),
+                                     (unsigned)(p->acdc_vol_x10 % 10u),
+                                     (unsigned)(rb / 10u), (unsigned)(rb % 10u));
+        }
+
+        case PULSE_ROW_ACDC_CUR:
+        {
+            uint16_t rb = 0u;
+
+            can_app_acdc_readback(0, &rb, 0);
+            return (uint8_t)snprintf(buf, size, "%cA :%u.%02u>%u.%02uA", mark,
+                                     (unsigned)(p->acdc_cur_x100 / 100u),
+                                     (unsigned)(p->acdc_cur_x100 % 100u),
+                                     (unsigned)(rb / 100u), (unsigned)(rb % 100u));
+        }
+
+        case PULSE_ROW_ACDC_PWR:
+        {
+            uint16_t rb = 0u;
+
+            can_app_acdc_readback(0, 0, &rb);
+            return (uint8_t)snprintf(buf, size, "%cKW:%u.%02u>%u.%02u", mark,
+                                     (unsigned)(p->acdc_pwr_x100 / 100u),
+                                     (unsigned)(p->acdc_pwr_x100 % 100u),
+                                     (unsigned)(rb / 100u), (unsigned)(rb % 100u));
+        }
+
+        case PULSE_ROW_ACDC_SW:
+            return (uint8_t)snprintf(buf, size, "%cSW   :%-3s", mark,
+                                     p->acdc_on ? "ON" : "OFF");
+
+        case PULSE_ROW_ACDC_TIMER_START:
+        {
+            uint16_t left = pulse_start_timer_left();
+
+            if (left > 0u)
+            {
+                return (uint8_t)snprintf(buf, size, "%cTup :%4us LEFT", mark,
+                                         (unsigned)left);
+            }
+
+            return (uint8_t)snprintf(buf, size, "%cTup :%4us", mark,
+                                     (unsigned)p->acdc_start_timer_s);
+        }
+
+        case PULSE_ROW_ACDC_TIMER_STOP:
+        {
+            uint16_t left = pulse_stop_timer_left();
+
+            if (left > 0u)
+            {
+                return (uint8_t)snprintf(buf, size, "%cTdn :%4us LEFT", mark,
+                                         (unsigned)left);
+            }
+
+            return (uint8_t)snprintf(buf, size, "%cTdn :%4us", mark,
+                                     (unsigned)p->acdc_stop_timer_s);
+        }
 
         case PULSE_ROW_TRIGGER:
             /* 触发按键样式: [GO] */
@@ -217,31 +308,25 @@ void display_show_edit_page(const pulse_edit_info_t *info)
     pad_line(line, 16u);
     oled_show_string(0, 0, line, 16);
 
-    if (info->bp)       /* 万分比: xx.xx 显示 */
     {
-        snprintf(line, sizeof(line), "%lu.%02lu %s",
-                 (unsigned long)(info->value / 100u),
-                 (unsigned long)(info->value % 100u), info->unit);
-    }
-    else
-    {
-        snprintf(line, sizeof(line), "%lu %s", (unsigned long)info->value, info->unit);
+        char num[16];
+
+        fixed_text(num, sizeof(num), info->value,
+                   info->bp ? 2u : info->dec);   /* bp=万分比兼容旧逻辑 */
+        snprintf(line, sizeof(line), "%s %s", num, info->unit);
     }
 
     pad_line(line, 10u);
     oled_show_string(0, 16, line, 24);
 
-    if (info->bp)
     {
-        snprintf(line, sizeof(line), "%lu.%02lu~%lu.%02lu %s",
-                 (unsigned long)(info->min / 100u), (unsigned long)(info->min % 100u),
-                 (unsigned long)(info->max / 100u), (unsigned long)(info->max % 100u),
-                 info->unit);
-    }
-    else
-    {
-        snprintf(line, sizeof(line), "%lu~%lu %s", (unsigned long)info->min,
-                 (unsigned long)info->max, info->unit);
+        char lo[16];
+        char hi[16];
+        uint8_t decimals = info->bp ? 2u : info->dec;
+
+        fixed_text(lo, sizeof(lo), info->min, decimals);
+        fixed_text(hi, sizeof(hi), info->max, decimals);
+        snprintf(line, sizeof(line), "%s~%s %s", lo, hi, info->unit);
     }
 
     pad_line(line, 21u);

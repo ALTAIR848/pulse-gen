@@ -72,14 +72,11 @@ add_custom_command(TARGET ${PROJECT_NAME}.elf POST_BUILD
         COMMENT "Building ${HEX_FILE}
 Building ${BIN_FILE}")
 
-# ---- ST-Link 自动烧录: cmake --build cmake-build-debug --target flash ----
-# 注意: 本段由 AI 添加, CubeMX 重新生成 CMakeLists.txt 时会丢失, 需重新追加
-set(STM32_PROGRAMMER_CLI
-    "D:/STM32CubeIDE_2.1.1/STM32CubeIDE/plugins/com.st.stm32cube.ide.mcu.externaltools.cubeprogrammer.win32_2.2.400.202601091506/tools/bin/STM32_Programmer_CLI.exe")
-
+# ST-Link烧录(openocd): cmake --build cmake-build-debug --target flash
+# 注意: 本文件若被CubeMX重新生成会丢失此目标, 需重新追加
+find_program(OPENOCD_EXE openocd HINTS "D:/OpenOCD-20211118-0.11.0/bin")
 add_custom_target(flash
-    COMMAND ${STM32_PROGRAMMER_CLI} -c port=SWD mode=UR reset=HWrst
-            -w ${HEX_FILE} -v -rst
-    DEPENDS ${PROJECT_NAME}.elf
-    COMMENT "Flashing ${HEX_FILE} via ST-Link SWD..."
-    USES_TERMINAL)
+        COMMAND ${OPENOCD_EXE} -f interface/stlink.cfg -f target/stm32f1x.cfg
+                -c "program ${HEX_FILE} verify reset exit"
+        DEPENDS ${PROJECT_NAME}.elf
+        COMMENT "Flashing ${HEX_FILE} via openocd + ST-Link")

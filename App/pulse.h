@@ -65,6 +65,15 @@ typedef struct
     uint32_t cs_clrw_us;                    /* 清零脉冲宽度 */
     uint32_t cs_clri_us;                    /* 清零脉冲间隔 */
     uint32_t cs_pulse_us;                   /* 触发后的单脉冲宽度 */
+
+    /* ACDC电源控制(三模式通用, 挂在Mode行下) */
+    uint8_t acdc_en;                        /* ACDC控制勾选: 0=不显示设置行(不持久化) */
+    uint8_t acdc_on;                        /* ACDC开关机: 0=关机(不持久化, 上电默认关机) */
+    uint16_t acdc_vol_x10;                  /* 电压给定 0.1V: 2000=200.0V */
+    uint16_t acdc_cur_x100;                 /* 电流给定 0.01A: 500=5.00A */
+    uint16_t acdc_pwr_x100;                 /* 功率给定 0.01KW: 100=1.00KW */
+    uint16_t acdc_start_timer_s;            /* 启动倒计时秒数: 0=不使能(立即输出) */
+    uint16_t acdc_stop_timer_s;             /* 关闭倒计时秒数: 0=不使能(无动作) */
 } pulse_param_t;
 
 /* ---- 主页行模型(显示与编辑共用) ---- */
@@ -84,10 +93,17 @@ typedef enum
     PULSE_ROW_CS_CLRW,      /* 清零+单脉冲: 清零脉冲宽度us */
     PULSE_ROW_CS_CLRI,      /* 清零+单脉冲: 清零间隔us */
     PULSE_ROW_CS_PULSE,     /* 清零+单脉冲: 脉冲宽度us */
+    PULSE_ROW_ACDC_EN,      /* ACDC: 功能勾选(布尔, 确认直接翻转) */
+    PULSE_ROW_ACDC_VOL,     /* ACDC: 电压给定V(编辑) */
+    PULSE_ROW_ACDC_CUR,     /* ACDC: 电流给定A(编辑) */
+    PULSE_ROW_ACDC_PWR,     /* ACDC: 功率给定KW(编辑) */
+    PULSE_ROW_ACDC_SW,      /* ACDC: 电源开关(布尔, 确认直接翻转) */
+    PULSE_ROW_ACDC_TIMER_START,  /* ACDC: 启动倒计时秒数(编辑, 0=立即输出) */
+    PULSE_ROW_ACDC_TIMER_STOP,   /* ACDC: 关闭倒计时秒数(编辑, 0=无动作) */
     PULSE_ROW_TRIGGER       /* 触发脉冲(动作行, 确认一次触发一次) */
 } pulse_row_type_t;
 
-#define PULSE_PAGE_MAX_ROWS 17u
+#define PULSE_PAGE_MAX_ROWS 32u
 
 typedef struct
 {
@@ -103,11 +119,12 @@ typedef struct
 typedef struct
 {
     const char *name;       /* 参数名, 如 "Freq T1" / "Duty T1C1" */
-    const char *unit;       /* "Hz" / "%" */
+    const char *unit;       /* "Hz" / "%" / "V" */
     uint32_t value;
     uint32_t min;
     uint32_t max;
-    uint8_t bp;             /* 1=值/范围按万分比显示(xx.xx) */
+    uint8_t bp;             /* 1=值/范围按万分比显示(xx.xx, 兼容占空比) */
+    uint8_t dec;            /* 小数位数: 0=整数 1=x.x 2=x.xx (定点数显示) */
 } pulse_edit_info_t;
 
 /* ---- API ---- */
@@ -119,6 +136,11 @@ void pulse_pwm_toggle(void);                    /* PWM总使能翻转 */
 void pulse_sync_toggle(void);                   /* T2/T3频率同步翻转 */
 void pulse_cs_toggle(void);                     /* 清零信号使能翻转 */
 void pulse_cs_disable(void);                    /* 清零信号强制禁用(切出模式时) */
+void pulse_acdc_toggle(void);                   /* ACDC功能勾选翻转 */
+void pulse_acdc_disable(void);                  /* ACDC强制关闭(切模式/设通道时) */
+void pulse_acdc_sw_toggle(void);                /* ACDC电源开关翻转(仅勾选后有效) */
+uint8_t pulse_acdc_sw_get(void);                /* 读取电源开关目标态 */
+void pulse_acdc_power_off(void);                /* 只关电源(清acdc_on+倒计时), 保留勾选 */
 
 void pulse_build_main_page(pulse_page_t *page); /* 按当前模式生成主页行列表 */
 const char *pulse_mode_name(pulse_mode_t m);
@@ -136,5 +158,32 @@ uint8_t pulse_param_load(void);                 /* FLASH加载, 返回1=载入�
 
 void pulse_trigger_fire(void);                  /* 触发脉冲请求(硬件未实现前仅计数) */
 uint32_t pulse_trigger_count(void);             /* 累计触发次数 */
+
+/* ---- ACDC双倒计时 + 待执行动作(纯软件, 运行时状态不持久化) ---- */
+typedef enum
+{
+    PULSE_PEND_NONE = 0,
+    PULSE_PEND_PWM_ENABLE,      /* 延迟执行: 使能PWM */
+    PULSE_PEND_DUAL_FIRE,       /* 延迟执行: 双脉冲触发 */
+    PULSE_PEND_CS_FIRE          /* 延迟执行: 清零+单脉冲触发 */
+} pulse_pending_t;
+
+/* 启动倒计时: 使能时延迟输出, 归零后由main执行pending动作 */
+void pulse_start_timer_begin(void);
+uint8_t pulse_start_timer_tick(void);           /* 返回1=本次归零 */
+uint16_t pulse_start_timer_left(void);
+uint8_t pulse_start_timer_running(void);
+
+/* 关闭倒计时: 使能时归零后关PWM+ACDC */
+void pulse_stop_timer_begin(void);
+uint8_t pulse_stop_timer_tick(void);
+uint16_t pulse_stop_timer_left(void);
+uint8_t pulse_stop_timer_running(void);
+
+/* 两个倒计时统一清除 + 待执行动作管理 */
+void pulse_timers_clear(void);
+void pulse_pending_set(pulse_pending_t act);
+pulse_pending_t pulse_pending_get(void);
+void pulse_pending_clear(void);
 
 #endif /* __PULSE_H */

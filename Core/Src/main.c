@@ -32,6 +32,7 @@
 #include "display.h"
 #include "pwm.h"
 #include "can_app.h"
+#include "can_driver.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -61,7 +62,7 @@
 /* USER CODE BEGIN PV */
 static uint32_t g_last_tick = 0;          /* 上次1秒任务执行时刻 */
 static uint32_t g_uptime_s = 0;           /* 开机以来的秒数 */
-static char g_line[96];                   /* 串口打印缓冲 */
+static char g_line[160];                  /* 串口打印缓冲 */
 
 /* UI 状态机 */
 typedef enum
@@ -79,6 +80,7 @@ static uint8_t g_scroll_top = 0;          /* 主页列表滚动起点 */
 static uint8_t g_ch_cursor = 0;           /* 通道子页光标(0=Back,1~6通道,7=Sync) */
 static uint8_t g_ch_scroll = 0;           /* 通道子页滚动起点 */
 static pulse_edit_info_t g_edit_info;     /* 编辑子页信息 */
+static uint8_t g_edit_row_type = 0;       /* 正在编辑的行类型(区分ACDC/PWM参数) */
 static pulse_mode_t g_mode_backup;        /* 进入模式选择前的备份 */
 static pwm_req_t g_pwm_req;               /* PWM 启动请求(编辑/启停时组装) */
 static uint8_t g_display_dirty = 1;       /* 需要刷新显示 */
@@ -150,6 +152,18 @@ static uint8_t cs_out_apply(void)
 }
 
 /**
+ * @brief  切模式后按新模式启动输出: CS模式即应用(时基常驻), 其他模式不自动开
+ * @note   调用前应已 pwm_out_stop()(清了cs_enabled), 故CS进入时ClrEn=OFF, CH1静默
+ */
+static void main_mode_output_enter(void)
+{
+  if (pulse_param_get()->mode == PULSE_MODE_CLEAR_SINGLE)
+  {
+    (void)cs_out_apply();   /* 进CS模式即启动T3时基(ClrEn=OFF时CH1静默,仍可触发单脉冲) */
+  }
+}
+
+/**
  * @brief  尝试启动 PWM 输出: 校验失败不动作(配置恒为可启动合法态)
  */
 static void pwm_out_start(void)
@@ -178,6 +192,89 @@ static void pwm_out_start(void)
   else
   {
     printf("PWM start: apply FAIL\r\n");
+  }
+}
+
+/**
+ * @brief  执行一个输出动作(底层, 立即执行, 不含ACDC倒计时逻辑)
+ */
+static void output_action_exec(pulse_pending_t act)
+{
+  const pulse_param_t *p = pulse_param_get();
+  uint8_t acted = 0u;     /* 动作是否真正执行成功(失败则不启动关闭倒计时) */
+
+  switch (act)
+  {
+    case PULSE_PEND_PWM_ENABLE:
+      pwm_out_start();
+      acted = 1u;         /* 配置恒为可启动合法态, 视为已执行 */
+      break;
+
+    case PULSE_PEND_DUAL_FIRE:
+      if (pwm_fire_dual(p->dual_p1_us, p->dual_gap_us, p->dual_p2_us))
+      {
+        pulse_trigger_fire();
+        acted = 1u;
+      }
+      else
+      {
+        printf(">> Dual fire FAIL (busy/resolution)\r\n");
+      }
+      break;
+
+    case PULSE_PEND_CS_FIRE:
+      if (pwm_cs_fire())
+      {
+        pulse_trigger_fire();
+        acted = 1u;
+      }
+      else
+      {
+        printf(">> CS fire FAIL (ClrEn off / busy)\r\n");
+      }
+      break;
+
+    default:
+      break;
+  }
+
+  /* 串联: 动作真正执行后才启动关闭倒计时(Tup→动作→Tdn→关机) */
+  if (acted && (p->acdc_stop_timer_s > 0u))
+  {
+    pulse_stop_timer_begin();
+    printf(">> Stop timer started in %us\r\n", (unsigned)p->acdc_stop_timer_s);
+  }
+}
+
+/**
+ * @brief  请求一个输出动作: 处理ACDC开机/关闭倒计时, 并按启动倒计时决定立即或延迟执行
+ * @note   "触发脉冲/使能PWM"事件统一入口。
+ *         启动倒计时Tup>0(使能): 若ACDC勾选则立即开机预热, 装填pending, 归零后才执行动作。
+ *         启动倒计时Tup=0(不使能): 立即执行动作, 不自动开机(即便ACDC已勾选也不开)。
+ *         关闭倒计时Tdn与Tup串联, 由output_action_exec在动作真正执行后启动。
+ */
+static void output_action_request(pulse_pending_t act)
+{
+  const pulse_param_t *p = pulse_param_get();
+
+  /* 启动倒计时: 使能则延迟执行, 否则立即执行 */
+  if (p->acdc_start_timer_s > 0u)
+  {
+    /* 仅启动倒计时使能时才开机预热: ACDC勾选且未开机则立即开机 */
+    if (p->acdc_en && !p->acdc_on)
+    {
+      pulse_acdc_sw_toggle();   /* 置开机标志(当前必为OFF) */
+      can_app_acdc_on(p->acdc_vol_x10, p->acdc_cur_x100, p->acdc_pwr_x100);
+    }
+
+    pulse_pending_set(act);
+    pulse_start_timer_begin();
+    printf(">> Action scheduled in %us\r\n", (unsigned)p->acdc_start_timer_s);
+  }
+  else
+  {
+    /* Tup=0: 立即执行动作, 不自动开ACDC */
+    output_action_exec(act);
   }
 }
 
@@ -258,6 +355,36 @@ static void ch_fix_scroll(void)
 }
 
 /**
+ * @brief  关闭ACDC电源(若开机中), 保留勾选, 清除倒计时/待执行动作
+ * @note   切模式/设通道/关闭倒计时到点 统一走这里。勾选态acdc_en保留(已持久化),
+ *         仅清开机态与运行态; 页面行数不变, 只更新SW/倒计时显示。
+ */
+static void acdc_all_off(void)
+{
+  const pulse_param_t *p = pulse_param_get();
+
+  if (p->acdc_on)
+  {
+    can_app_acdc_off();
+  }
+
+  pulse_acdc_power_off();    /* 清 acdc_on + 两个倒计时 + pending, 保留 acdc_en */
+}
+
+/**
+ * @brief  把当前ACDC设定值下发到电源(仅勾选且开机时)
+ */
+static void acdc_apply_current(void)
+{
+  const pulse_param_t *p = pulse_param_get();
+
+  if (p->acdc_en && p->acdc_on)
+  {
+    can_app_acdc_apply_set(p->acdc_vol_x10, p->acdc_cur_x100, p->acdc_pwr_x100);
+  }
+}
+
+/**
  * @brief  处理一个按键事件(电视遥控式交互)
  *  主页浏览: 上/下移动光标; 确认: 模式行进滚动选择, CHSel进通道子页, 数值行进编辑子页
  *  模式选择: 上/下实时切换模式(各模式参数独立), 短按确认锁定, 长按取消恢复
@@ -292,20 +419,52 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
           g_mode_backup = pulse_param_get()->mode;
           g_ui_state = UI_HOME_MODESEL;
         }
+        else if (type == (uint8_t)PULSE_ROW_ACDC_EN)
+        {
+          /* ACDC功能勾选: ON=展开设置行(电源保持关), OFF=收起并关机 */
+          uint8_t was_on = pulse_acdc_sw_get();
+
+          pulse_acdc_toggle();     /* 内部: 取消勾选会清 acdc_on/倒计时 */
+
+          if (was_on && !pulse_param_get()->acdc_en)
+          {
+            can_app_acdc_off();    /* 取消勾选时若开机中则发关机帧 */
+          }
+
+          main_rebuild_page();     /* 行数随勾选变化 */
+          main_fix_scroll();
+        }
+        else if (type == (uint8_t)PULSE_ROW_ACDC_SW)
+        {
+          /* 电源开关: ON=下发设定值后开机, OFF=关机 */
+          const pulse_param_t *pa = pulse_param_get();
+
+          pulse_acdc_sw_toggle();
+
+          if (pulse_param_get()->acdc_on)
+          {
+            can_app_acdc_on(pa->acdc_vol_x10, pa->acdc_cur_x100, pa->acdc_pwr_x100);
+          }
+          else
+          {
+            can_app_acdc_off();
+          }
+        }
         else if (type == (uint8_t)PULSE_ROW_CHSEL)
         {
           /* 进通道子页前禁用输出(用户约定: 退出后保持停止, 手动PWMEn恢复) */
           pwm_out_stop();
+          acdc_all_off();       /* 设置通道必关ACDC */
           g_ch_cursor = 0u;
           g_ch_scroll = 0u;
           g_ui_state = UI_CH_PAGE;
         }
         else if (type == (uint8_t)PULSE_ROW_PWM_EN)
         {
-          /* 布尔项: 确认直接翻转; ON=按当前参数启动输出 */
+          /* 布尔项: 确认直接翻转; ON=统一动作请求(含ACDC开机/双倒计时/延迟执行) */
           if (!pulse_param_get()->pwm_enabled)
           {
-            pwm_out_start();
+            output_action_request(PULSE_PEND_PWM_ENABLE);
           }
           else
           {
@@ -314,20 +473,10 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
         }
         else if (type == (uint8_t)PULSE_ROW_CS_EN)
         {
-          /* 清零使能: ON=启动清零流(T3连续+触发链); OFF=全停 */
+          /* ClrEn: 仅控制CH1清零波形是否输出, 不动T3时基(常驻)和单脉冲触发.
+           * ON=输出PWM1清零波形, OFF=CH1恒低静默; 切换时T3继续运行 */
           pulse_cs_toggle();
-
-          if (pulse_param_get()->cs_enabled)
-          {
-            if (cs_out_apply() == 0u)
-            {
-              pulse_cs_toggle();    /* 校验失败回滚, 保持OFF */
-            }
-          }
-          else
-          {
-            pwm_stop();             /* 全停(含武装中的T4) */
-          }
+          pwm_cs_set_clr_output(pulse_param_get()->cs_enabled);
         }
         else if (type == (uint8_t)PULSE_ROW_TIM_FREQ ||
                  type == (uint8_t)PULSE_ROW_CH_DUTY ||
@@ -338,8 +487,15 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
                  type == (uint8_t)PULSE_ROW_CS_FREQ ||
                  type == (uint8_t)PULSE_ROW_CS_CLRW ||
                  type == (uint8_t)PULSE_ROW_CS_CLRI ||
-                 type == (uint8_t)PULSE_ROW_CS_PULSE)
+                 type == (uint8_t)PULSE_ROW_CS_PULSE ||
+                 type == (uint8_t)PULSE_ROW_ACDC_VOL ||
+                 type == (uint8_t)PULSE_ROW_ACDC_CUR ||
+                 type == (uint8_t)PULSE_ROW_ACDC_PWR ||
+                 type == (uint8_t)PULSE_ROW_ACDC_TIMER_START ||
+                 type == (uint8_t)PULSE_ROW_ACDC_TIMER_STOP)
         {
+          g_edit_row_type = type;
+
           if (pulse_begin_edit(type, g_page.row[g_cursor].idx, &g_edit_info))
           {
             g_ui_state = UI_EDIT_PAGE;
@@ -347,36 +503,20 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
         }
         else if (type == (uint8_t)PULSE_ROW_TRIGGER)
         {
-          /* 触发脉冲: 确认一次触发一次
-           * 双脉冲模式 = 真触发(固定全通道齐发 P1/Gap/P2, 运行中丢弃;
-           *              PWM模式的通道勾选仅作用于PWM模式)
-           * 其他模式   = 计数桩(硬件后配) */
+          /* 触发脉冲: 统一走动作请求(含ACDC开机/双倒计时/延迟执行) */
           const pulse_param_t *pp = pulse_param_get();
 
-          if ((pp->mode == PULSE_MODE_DUAL) &&
-              pwm_fire_dual(pp->dual_p1_us, pp->dual_gap_us, pp->dual_p2_us))
+          if (pp->mode == PULSE_MODE_DUAL)
           {
-            pulse_trigger_fire();     /* 计数+LED反馈走原有路径 */
-          }
-          else if (pp->mode == PULSE_MODE_DUAL)
-          {
-            printf(">> Dual fire FAIL (busy/resolution)\r\n");
+            output_action_request(PULSE_PEND_DUAL_FIRE);
           }
           else if (pp->mode == PULSE_MODE_CLEAR_SINGLE)
           {
-            /* 清零+单脉冲: 武装T4, 下一清零周期的clrw+clri处出一个单脉冲 */
-            if (pwm_cs_fire())
-            {
-              pulse_trigger_fire();
-            }
-            else
-            {
-              printf(">> CS fire FAIL (ClrEn off / busy)\r\n");
-            }
+            output_action_request(PULSE_PEND_CS_FIRE);
           }
           else
           {
-            pulse_trigger_fire();
+            pulse_trigger_fire();   /* 其他模式: 计数桩 */
           }
         }
       }
@@ -393,6 +533,8 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
         if (pulse_param_get()->mode != old_mode)
         {
           pwm_out_stop();
+          acdc_all_off();   /* 切模式必关ACDC */
+          main_mode_output_enter();   /* 进CS模式即启动T3时基(ClrEn=OFF时CH1静默) */
         }
 
         main_rebuild_page();
@@ -407,6 +549,8 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
         if (pulse_param_get()->mode != old_mode)
         {
           pwm_out_stop();
+          acdc_all_off();   /* 切模式必关ACDC */
+          main_mode_output_enter();   /* 进CS模式即启动T3时基(ClrEn=OFF时CH1静默) */
         }
 
         main_rebuild_page();
@@ -418,6 +562,8 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
         if (pulse_param_get()->mode != g_mode_backup)
         {
           pwm_out_stop();
+          acdc_all_off();   /* 切模式必关ACDC */
+          main_mode_output_enter();   /* 进CS模式即启动T3时基(ClrEn=OFF时CH1静默) */
         }
         g_ui_state = UI_HOME_BROWSE;
       }
@@ -425,6 +571,8 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
       {
         /* 取消, 恢复原模式 */
         pulse_param_set_mode(g_mode_backup);
+        pwm_out_stop();             /* 清掉预览期间可能已启动的CS时基 */
+        main_mode_output_enter();   /* 恢复的模式若是CS则重启时基 */
         main_rebuild_page();
         main_fix_scroll();
         g_ui_state = UI_HOME_BROWSE;
@@ -484,7 +632,18 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
         {
           const pulse_param_t *pe = pulse_param_get();
 
-          if (pe->mode == PULSE_MODE_CLEAR_SINGLE)
+          /* ACDC参数: 无需PWM校验, 提交后若开机即时下发 */
+          if (g_edit_row_type == (uint8_t)PULSE_ROW_ACDC_VOL ||
+              g_edit_row_type == (uint8_t)PULSE_ROW_ACDC_CUR ||
+              g_edit_row_type == (uint8_t)PULSE_ROW_ACDC_PWR ||
+              g_edit_row_type == (uint8_t)PULSE_ROW_ACDC_TIMER_START ||
+              g_edit_row_type == (uint8_t)PULSE_ROW_ACDC_TIMER_STOP)
+          {
+            pulse_edit_commit();
+            g_ui_state = UI_HOME_BROWSE;
+            acdc_apply_current();
+          }
+          else if (pe->mode == PULSE_MODE_CLEAR_SINGLE)
           {
             /* CS模式: 独立校验(clear+interval+pulse须装进一个周期) */
             if (pwm_cs_validate(pe->cs_freq_hz, pe->cs_clrw_us,
@@ -493,8 +652,8 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
               pulse_edit_commit();    /* 保存返回 */
               g_ui_state = UI_HOME_BROWSE;
 
-              /* 清零流运行中: 停-配-启切到新参数(保持使能标志) */
-              if (pwm_is_running() && pe->cs_enabled)
+              /* CS时基运行中(T3常驻,与ClrEn无关): 停-配-启切到新参数 */
+              if (pwm_is_running())
               {
                 (void)cs_out_apply();
               }
@@ -513,6 +672,8 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
             {
               pulse_edit_commit();    /* 保存返回 */
               g_ui_state = UI_HOME_BROWSE;
+
+              /* 编辑PWM参数不做ACDC安全联动 */
 
               /* 输出运行中: 停-配-启瞬间切换到新参数 */
               if (pwm_is_running())
@@ -573,8 +734,71 @@ static void app_1s_task(void)
            p->ch[5].enabled, p->ch[5].duty_bp / 100u, p->ch[5].duty_bp % 100u, p->ch[5].phase_pct);
   printf("%s", g_line);
 
+  /* ACDC状态(单独一行, 避免主状态行溢出) */
+  {
+    uint16_t rb_v = 0u;
+    uint16_t rb_a = 0u;
+    uint16_t rb_kw = 0u;
+
+    can_app_acdc_readback(&rb_v, &rb_a, &rb_kw);
+    snprintf(g_line, sizeof(g_line),
+             "ACDC:en=%u sw=%u set=%u.%uV/%u.%uA/%u.%uKW "
+             "rb=%u.%uV/%u.%uA/%u.%uKW tup=%us tdn=%us\r\n",
+             p->acdc_en, p->acdc_on,
+             (unsigned)(p->acdc_vol_x10 / 10u), (unsigned)(p->acdc_vol_x10 % 10u),
+             (unsigned)(p->acdc_cur_x100 / 100u), (unsigned)(p->acdc_cur_x100 % 100u),
+             (unsigned)(p->acdc_pwr_x100 / 100u), (unsigned)(p->acdc_pwr_x100 % 100u),
+             (unsigned)(rb_v / 10u), (unsigned)(rb_v % 10u),
+             (unsigned)(rb_a / 100u), (unsigned)(rb_a % 100u),
+             (unsigned)(rb_kw / 100u), (unsigned)(rb_kw % 100u),
+             (unsigned)pulse_start_timer_left(), (unsigned)pulse_stop_timer_left());
+    printf("%s", g_line);
+  }
+
+  /* CAN错误处理(移植自jxps-hipims-basic Running_Error_Handle):
+   * 每秒转存通信统计 -> bus-off检查复位 + 发送失败/模块离线检查 + 模块错误位 -> ACDC开机中则自动关机 */
+  {
+    can_stat_t st;
+    can_stat_1s_tick(&st);
+
+    uint8_t boff = can_bus_off_check_reset(&hcan);
+    uint8_t comm_err = can_app_error_1s_tick(&st);
+    uint32_t mod_err = can_app_acdc_module_errors();
+
+    if (boff != 0u)
+    {
+      printf(">> CAN bus-off, software reset done (total=%lu)\r\n",
+             (unsigned long)can_bus_off_cnt);
+    }
+
+    if (((comm_err != CAN_APP_ERR_NONE) || (mod_err != 0u)) && (p->acdc_on != 0u))
+    {
+      acdc_all_off();
+      printf(">> CAN/module error, ACDC auto off (err=%u mod=%08lX)\r\n",
+             (unsigned)comm_err, (unsigned long)mod_err);
+    }
+  }
+
   /* ACDC心跳: 1Hz(gw协议心跳帧, 开机时另下发过一次关机帧) */
   can_app_1s_task();
+
+  /* ACDC启动倒计时: 归零后执行pending动作 */
+  if (pulse_start_timer_tick())
+  {
+    pulse_pending_t act = pulse_pending_get();
+
+    pulse_pending_clear();
+    printf(">> Start timer done, exec pending=%u\r\n", (unsigned)act);
+    output_action_exec(act);
+  }
+
+  /* ACDC关闭倒计时: 归零后关PWM+ACDC */
+  if (pulse_stop_timer_tick())
+  {
+    pwm_out_stop();
+    acdc_all_off();
+    printf(">> Stop timer done, PWM+ACDC off\r\n");
+  }
 
   /* 模式行秒数更新, 走整页刷新 */
   g_display_dirty = 1;
