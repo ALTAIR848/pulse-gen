@@ -65,7 +65,7 @@
 
 - 串口事件提示：`>> CAN bus-off, software reset done (total=N)` / `>> CAN/module error, ACDC auto off (err=X mod=XXXX)`
 - 模块在线判定：近期收到过本模块（源 0x80）帧即在线；"曾在线"门槛避免开机初期误报离线
-- 硬件自动重传保持 CAN 标准行为（AutoRetransmission=ENABLE）
+- 关闭硬件自动重传（AutoRetransmission=DISABLE）
 
 ### 触发双倒计时（三模式通用，全局常驻）
 主页动作行下方固定 **Tup / Tdn** 两行（**不属于 ACDC 展开区**，未勾选 ACDC 也常驻显示，默认均为 0）：
