@@ -130,6 +130,15 @@ static uint8_t main_row_text(char *buf, uint8_t size,
             return (uint8_t)snprintf(buf, size, "%cPulse:%5lu us", mark,
                                      (unsigned long)p->cs_pulse_us);
 
+        case PULSE_ROW_CS_DA_FREQ:
+            return (uint8_t)snprintf(buf, size, "%cDA-Freq:%6lu", mark,
+                                     (unsigned long)p->cs_da_freq_hz);
+
+        case PULSE_ROW_CS_DA_DUTY:
+            return (uint8_t)snprintf(buf, size, "%cDA-Duty:%2u.%02u%%", mark,
+                                     (unsigned)(p->cs_da_duty_bp / 100u),
+                                     (unsigned)(p->cs_da_duty_bp % 100u));
+
         case PULSE_ROW_ACDC_EN:
             return (uint8_t)snprintf(buf, size, "%cACDC  :%-3s", mark,
                                      p->acdc_en ? "ON" : "OFF");

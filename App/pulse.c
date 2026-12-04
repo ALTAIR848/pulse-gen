@@ -67,6 +67,8 @@ void pulse_param_init(void)
     g_pulse.cs_clrw_us = 10u;
     g_pulse.cs_clri_us = 10u;
     g_pulse.cs_pulse_us = 10u;
+    g_pulse.cs_da_freq_hz = 1000u;      /* DA: 1kHz */
+    g_pulse.cs_da_duty_bp = 5000u;      /* DA: 50.00% */
 
     /* ACDC默认值: 200.0V / 5.00A / 1.00KW, 倒计时不启动, 默认不勾选不开机 */
     g_pulse.acdc_en = 0u;
@@ -316,12 +318,13 @@ void pulse_build_main_page(pulse_page_t *page)
     }
     else    /* 清零+单脉冲: ClrEn/Trig已置顶, 此处仅参数 */
     {
-        static const uint8_t rows[4] = {
+        static const uint8_t rows[6] = {
             (uint8_t)PULSE_ROW_CS_FREQ, (uint8_t)PULSE_ROW_CS_CLRW,
-            (uint8_t)PULSE_ROW_CS_CLRI, (uint8_t)PULSE_ROW_CS_PULSE
+            (uint8_t)PULSE_ROW_CS_CLRI, (uint8_t)PULSE_ROW_CS_PULSE,
+            (uint8_t)PULSE_ROW_CS_DA_FREQ, (uint8_t)PULSE_ROW_CS_DA_DUTY
         };
 
-        for (uint32_t i = 0u; i < 4u; i++)
+        for (uint32_t i = 0u; i < 6u; i++)
         {
             page->row[page->count].type = rows[i];
             page->row[page->count].idx = 0u;
@@ -468,6 +471,28 @@ uint8_t pulse_begin_edit(uint8_t row_type, uint8_t idx, pulse_edit_info_t *info)
             ptr = &g_pulse.cs_pulse_us;
             break;
 
+        case PULSE_ROW_CS_DA_FREQ:
+            snprintf(s_edit_name, sizeof(s_edit_name), "DA-Freq");
+            unit = "Hz";
+            ptr = &g_pulse.cs_da_freq_hz;
+            min = PULSE_FREQ_MIN;
+            max = PULSE_DA_FREQ_MAX;
+            break;
+
+        case PULSE_ROW_CS_DA_DUTY:
+            snprintf(s_edit_name, sizeof(s_edit_name), "DA-Duty");
+            info->name = s_edit_name;
+            info->unit = "%";
+            info->value = g_pulse.cs_da_duty_bp;
+            info->min = 0u;
+            info->max = PULSE_DUTY_MAX;
+            info->bp = 1u;              /* 万分比按 xx.xx% 显示 */
+            s_edit_ptr = 0;
+            s_edit_backup = g_pulse.cs_da_duty_bp;
+            s_edit_row_kind = (uint8_t)PULSE_ROW_CS_DA_DUTY;
+            s_edit_active = 1u;
+            return 1u;
+
         /* ACDC定点数: 用row_kind分派(字段为uint16, 不能直接挂uint32指针) */
         case PULSE_ROW_ACDC_VOL:
             snprintf(s_edit_name, sizeof(s_edit_name), "Volt");
@@ -578,6 +603,27 @@ void pulse_edit_step(int8_t dir, uint32_t mult)
     {
         /* 占空比: 万分比 0~10000, ±1=0.01%, 倍率封顶100(=1%/拍) */
         uint16_t *pv = &g_pulse.ch[s_edit_idx].duty_bp;
+        int32_t m = (mult > 100u) ? 100u : (int32_t)mult;
+        int32_t v = (int32_t)*pv + (int32_t)dir * m;
+
+        if (v < 0)
+        {
+            v = 0;
+        }
+
+        if (v > (int32_t)PULSE_DUTY_MAX)
+        {
+            v = (int32_t)PULSE_DUTY_MAX;
+        }
+
+        *pv = (uint16_t)v;
+        return;
+    }
+
+    if (s_edit_row_kind == (uint8_t)PULSE_ROW_CS_DA_DUTY)
+    {
+        /* DA占空比: 万分比 0~10000, ±1=0.01%, 倍率封顶100 */
+        uint16_t *pv = &g_pulse.cs_da_duty_bp;
         int32_t m = (mult > 100u) ? 100u : (int32_t)mult;
         int32_t v = (int32_t)*pv + (int32_t)dir * m;
 
@@ -719,6 +765,9 @@ uint32_t pulse_edit_value(void)
 
     switch ((pulse_row_type_t)s_edit_row_kind)
     {
+        case PULSE_ROW_CS_DA_DUTY:
+            return g_pulse.cs_da_duty_bp;
+
         case PULSE_ROW_ACDC_VOL:
             return g_pulse.acdc_vol_x10;
 
@@ -764,6 +813,10 @@ void pulse_edit_cancel(void)
     {
         switch ((pulse_row_type_t)s_edit_row_kind)
         {
+            case PULSE_ROW_CS_DA_DUTY:
+                g_pulse.cs_da_duty_bp = (uint16_t)s_edit_backup;
+                break;
+
             case PULSE_ROW_ACDC_VOL:
                 g_pulse.acdc_vol_x10 = (uint16_t)s_edit_backup;
                 break;

@@ -10,6 +10,7 @@
 
 #define PWM_FREQ_MIN        1u
 #define PWM_FREQ_MAX        100000u     /* 100kHz, 72MHz标定后实测再调 */
+#define PWM_DA_FREQ_MAX     500000u     /* TIM2_CH4 DA: 72MHz/500kHz=144 ticks */
 #define PWM_CH_TOTAL        6u          /* T3:CH1/CH3/CH4, T4:CH1/CH2/CH3 */
 
 /* 占空比/相位常数 */
@@ -54,5 +55,13 @@ void pwm_cs_apply(uint32_t freq_hz, uint32_t clrw_us, uint32_t clri_us,
 void pwm_cs_set_clr_output(uint8_t on);  /* 运行时动态开关CH1清零输出(ON=PWM1波形/OFF=恒低), 不动T3时基 */
 uint8_t pwm_cs_fire(void);      /* 1=已武装(下一清零周期出一个单脉冲); 时基未运行/武装中=0丢弃 */
 uint8_t pwm_cs_poll(void);      /* 主循环轮询, 单脉冲刚完成返回1(内部已卸装) */
+
+/* ---- TIM2_CH4 DA PWM(PB11, PWM1, 独立时基) ----
+ * 仅在清零+单脉冲模式下输出; 进模式启动, 切模式/停机停止(CH4恒低);
+ * 频率/占空比可运行时重配, 不影响T3/T4清零与单脉冲时基 */
+uint8_t pwm_da_validate(uint32_t freq_hz, uint16_t duty_bp); /* 1=合法(1~500kHz, 占空比0~10000) */
+void pwm_da_apply(uint32_t freq_hz, uint16_t duty_bp);       /* 停-配-启, 非法则不动作 */
+void pwm_da_stop(void);                                      /* 关CH4并恒低 */
+uint8_t pwm_da_is_running(void);
 
 #endif /* __PWM_H */

@@ -985,6 +985,88 @@ void TIM3_IRQHandler(void)
     }
 }
 
+/* ---- TIM2_CH4 DA PWM(PB11, PWM1) ----
+ * 独立于T3/T4: CubeMX已配TIM2_CH4复用与PWM1, 这里按参数重配PSC/ARR/CCR4。
+ * 占空比0/100%直接落在CCR=0/ARR, PWM1下恒低/恒高, 无需切forced模式。 */
+static uint8_t s_da_running = 0u;
+
+uint8_t pwm_da_validate(uint32_t freq_hz, uint16_t duty_bp)
+{
+    uint32_t psc;
+    uint32_t arr;
+
+    if ((freq_hz < PWM_FREQ_MIN) || (freq_hz > PWM_DA_FREQ_MAX) ||
+        (duty_bp > PWM_DUTY_100))
+    {
+        return 0u;
+    }
+
+    return pwm_cal_arr(freq_hz, &psc, &arr);
+}
+
+void pwm_da_stop(void)
+{
+    TIM_OC_InitTypeDef oc = {0};
+
+    /* 不必先关CC4E: 直接把CH4配成FORCED_INACTIVE并保持使能, 引脚恒低 */
+    oc.OCMode = TIM_OCMODE_FORCED_INACTIVE;
+    oc.Pulse = 0u;
+    oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+    oc.OCFastMode = TIM_OCFAST_DISABLE;
+    (void)HAL_TIM_PWM_ConfigChannel(&htim2, &oc, TIM_CHANNEL_4);
+    TIM_CCxChannelCmd(TIM2, TIM_CHANNEL_4, TIM_CCx_ENABLE);
+    TIM_CHANNEL_STATE_SET(&htim2, TIM_CHANNEL_4, HAL_TIM_CHANNEL_STATE_READY);
+
+    /* 直接清CEN(__HAL_TIM_DISABLE会因CC4E已使能而拒清) */
+    __HAL_TIM_DISABLE(&htim2);
+    s_da_running = 0u;
+}
+
+void pwm_da_apply(uint32_t freq_hz, uint16_t duty_bp)
+{
+    uint32_t psc;
+    uint32_t arr;
+    uint32_t pulse;
+    TIM_ClockConfigTypeDef clk = {0};
+    TIM_OC_InitTypeDef oc = {0};
+
+    if (pwm_da_validate(freq_hz, duty_bp) == 0u)
+    {
+        return;
+    }
+
+    pwm_da_stop();
+
+    (void)pwm_cal_arr(freq_hz, &psc, &arr);
+    pulse = ((uint32_t)duty_bp * arr) / PWM_DUTY_100;
+
+    htim2.Instance = TIM2;
+    htim2.Init.Prescaler = psc - 1u;
+    htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim2.Init.Period = arr - 1u;
+    htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    (void)HAL_TIM_Base_Init(&htim2);
+    clk.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+    (void)HAL_TIM_ConfigClockSource(&htim2, &clk);
+    (void)HAL_TIM_PWM_Init(&htim2);
+
+    oc.OCMode = TIM_OCMODE_PWM1;
+    oc.Pulse = pulse;
+    oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+    oc.OCFastMode = TIM_OCFAST_DISABLE;
+    (void)HAL_TIM_PWM_ConfigChannel(&htim2, &oc, TIM_CHANNEL_4);
+
+    TIM_CHANNEL_STATE_SET(&htim2, TIM_CHANNEL_4, HAL_TIM_CHANNEL_STATE_READY);
+    (void)HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);
+    s_da_running = 1u;
+}
+
+uint8_t pwm_da_is_running(void)
+{
+    return s_da_running;
+}
+
 /* T4更新中断: 单脉冲计满(OPM自动清CEN), 收尾武装状态 */
 void TIM4_IRQHandler(void)
 {

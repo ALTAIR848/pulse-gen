@@ -34,6 +34,7 @@ typedef enum
 #define PULSE_TIM_COUNT     2u
 #define PULSE_FREQ_MIN      1u
 #define PULSE_FREQ_MAX      100000u
+#define PULSE_DA_FREQ_MAX   500000u /* TIM2_CH4(DA)频率上限: 72MHz/500kHz=144 ticks */
 #define PULSE_DUTY_MAX      10000u  /* 占空比万分比: 1=0.01%, 0~10000(=100%) */
 #define PULSE_PHASE_MAX     99u     /* 相位 0~99% */
 
@@ -65,6 +66,8 @@ typedef struct
     uint32_t cs_clrw_us;                    /* 清零脉冲宽度 */
     uint32_t cs_clri_us;                    /* 清零脉冲间隔 */
     uint32_t cs_pulse_us;                   /* 触发后的单脉冲宽度 */
+    uint32_t cs_da_freq_hz;                 /* TIM2_CH4(DA) PWM频率 */
+    uint16_t cs_da_duty_bp;                 /* TIM2_CH4(DA) 占空比万分比 1=0.01% */
 
     /* ACDC电源控制(三模式通用, 挂在Mode行下) */
     uint8_t acdc_en;                        /* ACDC控制勾选: 0=不显示设置行(不持久化) */
@@ -93,6 +96,8 @@ typedef enum
     PULSE_ROW_CS_CLRW,      /* 清零+单脉冲: 清零脉冲宽度us */
     PULSE_ROW_CS_CLRI,      /* 清零+单脉冲: 清零间隔us */
     PULSE_ROW_CS_PULSE,     /* 清零+单脉冲: 脉冲宽度us */
+    PULSE_ROW_CS_DA_FREQ,   /* 清零+单脉冲: TIM2_CH4(DA) 频率Hz */
+    PULSE_ROW_CS_DA_DUTY,   /* 清零+单脉冲: TIM2_CH4(DA) 占空比 */
     PULSE_ROW_ACDC_EN,      /* ACDC: 功能勾选(布尔, 确认直接翻转) */
     PULSE_ROW_ACDC_VOL,     /* ACDC: 电压给定V(编辑) */
     PULSE_ROW_ACDC_CUR,     /* ACDC: 电流给定A(编辑) */

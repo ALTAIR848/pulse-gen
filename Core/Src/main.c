@@ -121,6 +121,7 @@ static void build_pwm_req(void)
 static void pwm_out_stop(void)
 {
   pwm_stop();
+  pwm_da_stop();        /* DA(TIM2_CH4)仅在CS模式输出, 通用停机路径一并关断 */
 
   if (pulse_param_get()->pwm_enabled)
   {
@@ -152,6 +153,23 @@ static uint8_t cs_out_apply(void)
 }
 
 /**
+ * @brief  按CS模式参数启动DA(PWM1 on TIM2_CH4)
+ */
+static void da_out_apply(void)
+{
+  const pulse_param_t *p = pulse_param_get();
+
+  if (pwm_da_validate(p->cs_da_freq_hz, p->cs_da_duty_bp) == 0u)
+  {
+    printf("DA apply: validate FAIL (F=%lu D=%u)\r\n",
+           (unsigned long)p->cs_da_freq_hz, (unsigned)p->cs_da_duty_bp);
+    return;
+  }
+
+  pwm_da_apply(p->cs_da_freq_hz, p->cs_da_duty_bp);
+}
+
+/**
  * @brief  切模式后按新模式启动输出: CS模式即应用(时基常驻), 其他模式不自动开
  * @note   调用前应已 pwm_out_stop()(清了cs_enabled), 故CS进入时ClrEn=OFF, CH1静默
  */
@@ -160,6 +178,7 @@ static void main_mode_output_enter(void)
   if (pulse_param_get()->mode == PULSE_MODE_CLEAR_SINGLE)
   {
     (void)cs_out_apply();   /* 进CS模式即启动T3时基(ClrEn=OFF时CH1静默,仍可触发单脉冲) */
+    da_out_apply();         /* 同时启动DA(PWM1), 与T3/T4时基独立 */
   }
 }
 
@@ -488,6 +507,8 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
                  type == (uint8_t)PULSE_ROW_CS_CLRW ||
                  type == (uint8_t)PULSE_ROW_CS_CLRI ||
                  type == (uint8_t)PULSE_ROW_CS_PULSE ||
+                 type == (uint8_t)PULSE_ROW_CS_DA_FREQ ||
+                 type == (uint8_t)PULSE_ROW_CS_DA_DUTY ||
                  type == (uint8_t)PULSE_ROW_ACDC_VOL ||
                  type == (uint8_t)PULSE_ROW_ACDC_CUR ||
                  type == (uint8_t)PULSE_ROW_ACDC_PWR ||
@@ -643,6 +664,21 @@ static void ui_handle_event(key_event_t ev, key_id_t id)
             g_ui_state = UI_HOME_BROWSE;
             acdc_apply_current();
           }
+          else if (g_edit_row_type == (uint8_t)PULSE_ROW_CS_DA_FREQ ||
+                   g_edit_row_type == (uint8_t)PULSE_ROW_CS_DA_DUTY)
+          {
+            /* DA参数独立校验: 校验通过立即重配TIM2_CH4, 不扰动T3/T4时基 */
+            if (pwm_da_validate(pe->cs_da_freq_hz, pe->cs_da_duty_bp))
+            {
+              pulse_edit_commit();
+              g_ui_state = UI_HOME_BROWSE;
+              da_out_apply();
+            }
+            else
+            {
+              pulse_edit_cancel();
+            }
+          }
           else if (pe->mode == PULSE_MODE_CLEAR_SINGLE)
           {
             /* CS模式: 独立校验(clear+interval+pulse须装进一个周期) */
@@ -755,6 +791,21 @@ static void app_1s_task(void)
     printf("%s", g_line);
   }
 
+  /* CS模式下DA输出状态(独立于ACDC行): 含寄存器实况, 便于排查"无波形" */
+  if (p->mode == PULSE_MODE_CLEAR_SINGLE)
+  {
+    snprintf(g_line, sizeof(g_line),
+             "DA:F=%luHz D=%u.%02u%% run=%u CEN=%u CC4E=%u ARR=%lu CCR4=%lu MAPR=%lX\r\n",
+             (unsigned long)p->cs_da_freq_hz,
+             (unsigned)(p->cs_da_duty_bp / 100u), (unsigned)(p->cs_da_duty_bp % 100u),
+             (unsigned)pwm_da_is_running(),
+             (unsigned)((TIM2->CR1 & TIM_CR1_CEN) != 0u),
+             (unsigned)((TIM2->CCER & TIM_CCER_CC4E) != 0u),
+             (unsigned long)TIM2->ARR, (unsigned long)TIM2->CCR4,
+             (unsigned long)(AFIO->MAPR & 0x600u));
+    printf("%s", g_line);
+  }
+
   /* CAN错误处理(移植自jxps-hipims-basic Running_Error_Handle):
    * 每秒转存通信统计 -> bus-off检查复位 + 发送失败/模块离线检查 + 模块错误位 -> ACDC开机中则自动关机 */
   {
@@ -848,6 +899,11 @@ int main(void)
   can_app_init();               /* CAN启动+过滤, 初始化gw电源0x80 */
   key_init();
   display_init();
+  pwm_da_stop();                /* TIM2_CH4初始恒低 */
+  if (pulse_param_get()->mode == PULSE_MODE_CLEAR_SINGLE)
+  {
+    da_out_apply();             /* 上电即CS模式时自动开DA(用户要求), T3时基仍不启动 */
+  }
   main_rebuild_page();
   printf("pulse-gen started\r\n");
 
