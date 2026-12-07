@@ -171,7 +171,7 @@ static void da_out_apply(void)
 
 /**
  * @brief  切模式后按新模式启动输出: CS模式即应用(时基常驻), 其他模式不自动开
- * @note   调用前应已 pwm_out_stop()(清了cs_enabled), 故CS进入时ClrEn=OFF, CH1静默
+ * @note   调用前应已 pwm_out_stop() 或刚上电(cs_enabled不持久化, load已清零), 故CS进入时ClrEn=OFF, CH1静默
  */
 static void main_mode_output_enter(void)
 {
@@ -902,7 +902,10 @@ int main(void)
   pwm_da_stop();                /* TIM2_CH4初始恒低 */
   if (pulse_param_get()->mode == PULSE_MODE_CLEAR_SINGLE)
   {
-    da_out_apply();             /* 上电即CS模式时自动开DA(用户要求), T3时基仍不启动 */
+    /* 上电即CS模式: 与手动切入走同一入口, 启动T3时基+DA。
+     * cs_enabled不持久化(上电恒0), 故CH1清零波形仍静默, 使能ClrEn后即可输出;
+     * 若此前只开DA不启T3, 则s_cs_clr_on=0 -> pwm_cs_set_clr_output()被忽略, 使能清零无输出 */
+    main_mode_output_enter();
   }
   main_rebuild_page();
   printf("pulse-gen started\r\n");
